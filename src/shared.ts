@@ -1,0 +1,25 @@
+export type ConnectionState = "online" | "degraded" | "offline";
+
+export interface PingSample {
+  timestamp: number;
+  latencyMs: number | null;
+  ok: boolean;
+}
+
+export interface NetworkSnapshot {
+  timestamp: number;
+  pingHost: string;
+  pingIntervalMs: number;
+  state: ConnectionState;
+  latencyMs: number | null;
+  packetLossPercent: number;
+  interfaceName: string | null;
+  hardwareLabel: string | null;
+  ssid: string | null;
+  localIpv4: string | null;
+  publicIpv4: string | null;
+  gateway: string | null;
+  downloadBytesPerSecond: number;
+  uploadBytesPerSecond: number;
+  history: PingSample[];
+}

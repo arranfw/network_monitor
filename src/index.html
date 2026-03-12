@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0"
+    />
+    <title>Network Monitor</title>
+    <link
+      rel="stylesheet"
+      href="./styles.css"
+    />
+  </head>
+  <body>
+    <main class="panel">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">macOS menu bar monitor</p>
+          <h1>Network Monitor</h1>
+        </div>
+        <div class="topbar-actions">
+          <label
+            class="interval-control"
+            for="intervalInput"
+          >
+            <span class="interval-label">Ping every</span>
+            <div class="interval-input-wrap">
+              <input
+                id="intervalInput"
+                class="interval-input"
+                type="number"
+                min="1"
+                max="60"
+                step="1"
+                value="2"
+              />
+              <span class="interval-unit">sec</span>
+            </div>
+          </label>
+          <button
+            id="refreshButton"
+            type="button"
+          >
+            Refresh
+          </button>
+        </div>
+      </section>
+
+      <section class="hero-card">
+        <div class="hero-row">
+          <span
+            id="stateBadge"
+            class="state-badge"
+          >
+            checking
+          </span>
+          <p
+            id="pingHost"
+            class="ping-host"
+          >
+            Loading ping target
+          </p>
+        </div>
+
+        <div class="headline-grid">
+          <div>
+            <p class="label">Current latency</p>
+            <div
+              id="latencyValue"
+              class="headline-value"
+            >
+              --
+            </div>
+          </div>
+          <div>
+            <p class="label">Packet loss</p>
+            <div
+              id="lossValue"
+              class="headline-side"
+            >
+              --
+            </div>
+          </div>
+        </div>
+
+        <canvas
+          id="latencyChart"
+          width="360"
+          height="170"
+        ></canvas>
+        <p
+          id="chartCaption"
+          class="caption"
+        >
+          Waiting for enough samples to draw the graph.
+        </p>
+      </section>
+
+      <section class="detail-grid">
+        <article class="detail-card">
+          <p class="label">Connection</p>
+          <p
+            id="connectionValue"
+            class="detail-value"
+          >
+            --
+          </p>
+        </article>
+        <article class="detail-card">
+          <p class="label">Wi-Fi</p>
+          <p
+            id="wifiValue"
+            class="detail-value"
+          >
+            --
+          </p>
+        </article>
+        <article class="detail-card">
+          <p class="label">Updated</p>
+          <p
+            id="updatedValue"
+            class="detail-value"
+          >
+            --
+          </p>
+        </article>
+      </section>
+    </main>
+
+    <script
+      type="module"
+      src="./renderer.js"
+    ></script>
+  </body>
+  </html>
