@@ -844,9 +844,7 @@ function createTray() {
 app.whenReady().then(() => {
   initializeStorage();
   restorePersistedHistory();
-  if (!IS_DEV) {
-    app.dock?.hide();
-  }
+  app.dock?.hide();
   createTray();
   createWindow();
   startRefreshLoop();
