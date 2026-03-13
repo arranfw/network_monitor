@@ -1,4 +1,4 @@
-import type { NetworkSnapshot, PingSample } from "./shared.js";
+import type { ConnectionState, NetworkSnapshot, PingSample } from "./shared.js";
 
 const latencyValue = document.querySelector<HTMLDivElement>("#latencyValue");
 const lossValue = document.querySelector<HTMLDivElement>("#lossValue");
@@ -7,13 +7,36 @@ const pingHost = document.querySelector<HTMLParagraphElement>("#pingHost");
 const connectionValue = document.querySelector<HTMLParagraphElement>("#connectionValue");
 const wifiValue = document.querySelector<HTMLParagraphElement>("#wifiValue");
 const updatedValue = document.querySelector<HTMLParagraphElement>("#updatedValue");
-const chartCaption = document.querySelector<HTMLParagraphElement>("#chartCaption");
 const latencyChart = document.querySelector<HTMLCanvasElement>("#latencyChart");
 const refreshButton = document.querySelector<HTMLButtonElement>("#refreshButton");
 const intervalInput = document.querySelector<HTMLInputElement>("#intervalInput");
+const bucketInput = document.querySelector<HTMLInputElement>("#bucketInput");
 
 let latestSnapshot: NetworkSnapshot | null = null;
 let isApplyingInterval = false;
+let isApplyingBucket = false;
+const DEFAULT_CHART_BUCKET_MS = 60_000;
+const MIN_CHART_BUCKET_MS = 6_000;
+const MIN_CHART_BUCKET_MINUTES = 0.1;
+const MAX_CHART_BUCKET_MINUTES = 60;
+let chartBucketMs = DEFAULT_CHART_BUCKET_MS;
+
+function formatBucketMinutes(bucketMs: number) {
+  const bucketMinutes = bucketMs / DEFAULT_CHART_BUCKET_MS;
+  return Number.isInteger(bucketMinutes)
+    ? String(bucketMinutes)
+    : bucketMinutes.toFixed(1);
+}
+
+function normalizeChartBucketMs(bucketMs: number) {
+  if (!Number.isFinite(bucketMs)) {
+    return DEFAULT_CHART_BUCKET_MS;
+  }
+
+  return Math.round(
+    Math.min(Math.max(bucketMs, MIN_CHART_BUCKET_MS), MAX_CHART_BUCKET_MINUTES * DEFAULT_CHART_BUCKET_MS),
+  );
+}
 
 function formatLatency(latencyMs: number | null) {
   if (latencyMs === null) {
@@ -42,15 +65,63 @@ function formatTimeWindowLabel(totalSeconds: number) {
     return `-${Math.max(1, Math.round(totalSeconds))}s`;
   }
 
-  const minutes = totalSeconds / 60;
-  if (minutes < 10) {
-    return `-${minutes.toFixed(1)}m`;
+  const roundedSeconds = Math.max(1, Math.round(totalSeconds));
+  const minutes = Math.floor(roundedSeconds / 60);
+  const seconds = roundedSeconds % 60;
+
+  if (seconds === 0) {
+    return `-${minutes}m`;
   }
 
-  return `-${Math.round(minutes)}m`;
+  return `-${minutes}m ${seconds}s`;
 }
 
-function drawHistory(samples: PingSample[], pingIntervalMs: number) {
+function buildAggregatedBars(
+  samples: PingSample[],
+  maxBars: number,
+  bucketWindowMs: number,
+) {
+  const groupedSamples = new Map<number, PingSample[]>();
+
+  for (const sample of samples) {
+    const bucketIndex = Math.floor(sample.timestamp / bucketWindowMs);
+    const bucket = groupedSamples.get(bucketIndex);
+
+    if (bucket) {
+      bucket.push(sample);
+    } else {
+      groupedSamples.set(bucketIndex, [sample]);
+    }
+  }
+
+  const bars = Array.from(groupedSamples.entries())
+    .sort(([leftIndex], [rightIndex]) => leftIndex - rightIndex)
+    .map(([, chunk]) => {
+    const successfulLatencies = chunk
+      .map((sample) => sample.latencyMs)
+      .filter((value): value is number => value !== null)
+      .sort((left, right) => left - right);
+    const p95Index = successfulLatencies.length
+      ? Math.ceil(successfulLatencies.length * 0.95) - 1
+      : -1;
+
+    return {
+      latencyMs: successfulLatencies.length
+        ? successfulLatencies.reduce((total, value) => total + value, 0) / successfulLatencies.length
+        : null,
+      p95LatencyMs: successfulLatencies.length ? successfulLatencies[p95Index] : null,
+      hasOfflineSample: chunk.some((sample) => !sample.ok || sample.latencyMs === null),
+    };
+  });
+
+  return bars.slice(-maxBars);
+}
+
+function drawHistory(
+  samples: PingSample[],
+  bucketWindowMs: number,
+  connectionState: ConnectionState,
+) {
   if (!latencyChart) {
     return;
   }
@@ -73,21 +144,32 @@ function drawHistory(samples: PingSample[], pingIntervalMs: number) {
   const chartPadding = { top: 18, right: 10, bottom: 30, left: 54 };
   const chartHeight = height - chartPadding.top - chartPadding.bottom;
   const chartWidth = width - chartPadding.left - chartPadding.right;
-  const visibleSamples = samples.slice(-60);
-  const successfulLatencies = visibleSamples
-    .map((sample) => sample.latencyMs)
+  const barWidth = 2;
+  const p95BarWidth = 4;
+  const barGap = 2;
+  const maxBars = Math.max(1, Math.floor((chartWidth + barGap) / (barWidth + barGap)));
+  const effectiveBucketWindowMs = normalizeChartBucketMs(bucketWindowMs);
+  const aggregatedBars = buildAggregatedBars(samples, maxBars, effectiveBucketWindowMs);
+  const successfulLatencies = aggregatedBars
+    .flatMap((bar) => [bar.latencyMs, bar.p95LatencyMs])
     .filter((value): value is number => value !== null);
   const maxLatency = Math.max(150, ...successfulLatencies, 0);
   const yTicks = [0, maxLatency / 2, maxLatency];
-  const totalWindowSeconds = Math.max(
-    1,
-    ((Math.max(visibleSamples.length - 1, 1) * pingIntervalMs) / 1000),
-  );
-  const barWidth = Math.max(4, chartWidth / Math.max(visibleSamples.length, 1) - 2);
+  const secondsPerBar = effectiveBucketWindowMs / 1000;
+  const fullWindowSeconds = Math.max(1, maxBars * secondsPerBar);
+  const seriesWidth = aggregatedBars.length
+    ? aggregatedBars.length * barWidth + (aggregatedBars.length - 1) * barGap
+    : 0;
+  const seriesStartX = chartPadding.left + chartWidth - seriesWidth;
 
   const background = context.createLinearGradient(0, 0, width, height);
-  background.addColorStop(0, "rgba(255, 255, 255, 0.08)");
-  background.addColorStop(1, "rgba(255, 255, 255, 0.02)");
+  if (connectionState === "offline") {
+    background.addColorStop(0, "rgba(255, 107, 107, 0.16)");
+    background.addColorStop(1, "rgba(255, 107, 107, 0.05)");
+  } else {
+    background.addColorStop(0, "rgba(255, 255, 255, 0.08)");
+    background.addColorStop(1, "rgba(255, 255, 255, 0.02)");
+  }
   context.fillStyle = background;
   context.fillRect(0, 0, width, height);
 
@@ -107,21 +189,37 @@ function drawHistory(samples: PingSample[], pingIntervalMs: number) {
     context.fillText(`${Math.round(tick)} ms`, chartPadding.left - 8, y);
   }
 
-  visibleSamples.forEach((sample, index) => {
-    const x = chartPadding.left + index * (barWidth + 2);
+  aggregatedBars.forEach((bar, index) => {
+    const x = seriesStartX + index * (barWidth + barGap);
+    const p95X = x - Math.floor((p95BarWidth - barWidth) / 2);
 
-    if (!sample.ok || sample.latencyMs === null) {
+    if (bar.p95LatencyMs !== null) {
+      const normalizedP95Height = Math.max(6, (bar.p95LatencyMs / maxLatency) * chartHeight);
+      const p95Y = chartPadding.top + chartHeight - normalizedP95Height;
+
+      if (bar.p95LatencyMs < 60) {
+        context.fillStyle = "rgba(116, 232, 180, 0.28)";
+      } else if (bar.p95LatencyMs < 120) {
+        context.fillStyle = "rgba(255, 202, 107, 0.28)";
+      } else {
+        context.fillStyle = "rgba(255, 145, 77, 0.3)";
+      }
+
+      context.fillRect(p95X, p95Y, p95BarWidth, normalizedP95Height);
+    }
+
+    if (bar.hasOfflineSample || bar.latencyMs === null) {
       context.fillStyle = "rgba(255, 107, 107, 0.75)";
       context.fillRect(x, chartPadding.top, barWidth, chartHeight);
       return;
     }
 
-    const normalizedHeight = Math.max(6, (sample.latencyMs / maxLatency) * chartHeight);
+    const normalizedHeight = Math.max(6, (bar.latencyMs / maxLatency) * chartHeight);
     const y = chartPadding.top + chartHeight - normalizedHeight;
 
-    if (sample.latencyMs < 60) {
+    if (bar.latencyMs < 60) {
       context.fillStyle = "rgba(116, 232, 180, 0.9)";
-    } else if (sample.latencyMs < 120) {
+    } else if (bar.latencyMs < 120) {
       context.fillStyle = "rgba(255, 202, 107, 0.9)";
     } else {
       context.fillStyle = "rgba(255, 145, 77, 0.92)";
@@ -134,18 +232,13 @@ function drawHistory(samples: PingSample[], pingIntervalMs: number) {
   context.font = "11px Avenir Next, sans-serif";
   context.textBaseline = "alphabetic";
   context.textAlign = "left";
-  context.fillText(formatTimeWindowLabel(totalWindowSeconds), chartPadding.left, height - 6);
-  context.textAlign = "center";
-  context.fillText("Time", chartPadding.left + chartWidth / 2, height - 6);
+  context.fillText(
+    formatTimeWindowLabel(fullWindowSeconds),
+    chartPadding.left,
+    height - 6,
+  );
   context.textAlign = "right";
   context.fillText("Now", width - chartPadding.right, height - 6);
-
-  context.save();
-  context.translate(14, chartPadding.top + chartHeight / 2);
-  context.rotate(-Math.PI / 2);
-  context.textAlign = "center";
-  context.fillText("Latency (ms)", 0, 0);
-  context.restore();
 }
 
 function render(snapshot: NetworkSnapshot) {
@@ -183,14 +276,12 @@ function render(snapshot: NetworkSnapshot) {
     intervalInput.value = String(Math.round(snapshot.pingIntervalMs / 1000));
   }
 
-  if (chartCaption) {
-    chartCaption.textContent =
-      snapshot.latencyMs === null
-        ? "Current sample timed out. Red bars indicate missed replies."
-        : "Green bars are healthy latency. Amber and orange mark slower responses.";
+  if (bucketInput && !isApplyingBucket) {
+    chartBucketMs = normalizeChartBucketMs(snapshot.chartBucketMs);
+    bucketInput.value = formatBucketMinutes(chartBucketMs);
   }
 
-  drawHistory(snapshot.history, snapshot.pingIntervalMs);
+  drawHistory(snapshot.history, chartBucketMs, snapshot.state);
 }
 
 refreshButton?.addEventListener("click", async () => {
@@ -219,6 +310,32 @@ async function applyPingInterval() {
   }
 }
 
+async function applyChartBucket() {
+  if (!bucketInput) {
+    return;
+  }
+
+  const parsedValue = Number.parseFloat(bucketInput.value);
+  const nextMinutes = Number.isFinite(parsedValue)
+    ? Math.min(Math.max(parsedValue, MIN_CHART_BUCKET_MINUTES), MAX_CHART_BUCKET_MINUTES)
+    : 1;
+
+  chartBucketMs = normalizeChartBucketMs(nextMinutes * DEFAULT_CHART_BUCKET_MS);
+  bucketInput.value = formatBucketMinutes(chartBucketMs);
+  isApplyingBucket = true;
+
+  try {
+    if (latestSnapshot) {
+      drawHistory(latestSnapshot.history, chartBucketMs, latestSnapshot.state);
+    }
+
+    const snapshot = await window.networkMonitor.setChartBucketMs(chartBucketMs);
+    render(snapshot);
+  } finally {
+    isApplyingBucket = false;
+  }
+}
+
 intervalInput?.addEventListener("change", () => {
   void applyPingInterval();
 });
@@ -227,15 +344,31 @@ intervalInput?.addEventListener("blur", () => {
   void applyPingInterval();
 });
 
+bucketInput?.addEventListener("change", () => {
+  void applyChartBucket();
+});
+
+bucketInput?.addEventListener("blur", () => {
+  void applyChartBucket();
+});
+
 window.addEventListener("resize", () => {
   if (latestSnapshot) {
-    drawHistory(latestSnapshot.history, latestSnapshot.pingIntervalMs);
+    drawHistory(
+      latestSnapshot.history,
+      chartBucketMs,
+      latestSnapshot.state,
+    );
   }
 });
 
 const resizeObserver = new ResizeObserver(() => {
   if (latestSnapshot) {
-    drawHistory(latestSnapshot.history, latestSnapshot.pingIntervalMs);
+    drawHistory(
+      latestSnapshot.history,
+      chartBucketMs,
+      latestSnapshot.state,
+    );
   }
 });
 

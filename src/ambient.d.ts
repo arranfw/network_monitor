@@ -4,6 +4,7 @@ interface NetworkMonitorApi {
   getSnapshot: () => Promise<NetworkSnapshot>;
   refresh: () => Promise<NetworkSnapshot>;
   setPingIntervalMs: (intervalMs: number) => Promise<NetworkSnapshot>;
+  setChartBucketMs: (bucketMs: number) => Promise<NetworkSnapshot>;
   onSnapshot: (listener: (snapshot: NetworkSnapshot) => void) => () => void;
 }
 

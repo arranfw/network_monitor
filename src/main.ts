@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { execFile } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import si, { Systeminformation } from "systeminformation";
 import type { ConnectionState, NetworkSnapshot, PingSample } from "./shared.js";
@@ -42,13 +43,23 @@ type WifiConnectionData = Systeminformation.WifiConnectionData;
 
 const execFileAsync = promisify(execFile);
 
-const WINDOW_SIZE = { width: 400, height: 500 };
+const WINDOW_SIZE = { width: 400, height: 700 };
 const HISTORY_LIMIT = 90;
 const DEFAULT_PING_INTERVAL_MS = 2_000;
 const MIN_PING_INTERVAL_MS = 1_000;
 const MAX_PING_INTERVAL_MS = 60_000;
+const DEFAULT_CHART_BUCKET_MS = 60_000;
+const MIN_CHART_BUCKET_MS = 6_000;
+const MAX_CHART_BUCKET_MS = 60 * 60_000;
 const PUBLIC_IP_TTL_MS = 60_000;
 const NETWORK_DETAILS_TTL_MS = 15_000;
+const MEMORY_HISTORY_WINDOW_MS = 6 * 60 * 60 * 1_000;
+const MEMORY_HISTORY_LIMIT = 25_000;
+const RAW_SAMPLE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+const AGGREGATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+const MINUTE_BUCKET_MS = 60_000;
+const RETENTION_PRUNE_INTERVAL_MS = 15 * 60 * 1_000;
+const STATUS_SAMPLE_LIMIT = 90;
 const DEFAULT_PING_HOST = process.env.PING_HOST || "1.1.1.1";
 const IS_DEV = !app.isPackaged;
 const TRAY_CLICK_SUPPRESSION_MS = 250;
@@ -64,17 +75,49 @@ let refreshInFlight: Promise<NetworkSnapshot> | null = null;
 let trayMenu: Electron.Menu | null = null;
 let suppressTrayClickUntil = 0;
 let pingIntervalMs = DEFAULT_PING_INTERVAL_MS;
+let chartBucketMs = DEFAULT_CHART_BUCKET_MS;
+let pingSequence = 0;
+let storage: Storage | null = null;
+let lastRetentionPruneAt = 0;
 let cachedNetworkDetails: Omit<
   NetworkSnapshot,
   | "timestamp"
   | "pingHost"
   | "pingIntervalMs"
+  | "chartBucketMs"
   | "state"
   | "latencyMs"
   | "packetLossPercent"
   | "history"
 > | null = null;
 let networkDetailsFetchedAt = 0;
+
+interface AggregatedMinuteRow {
+  bucket_start_ms: number;
+  sample_count: number;
+  success_count: number;
+  offline_count: number;
+  latency_sum_ms: number;
+  p95_latency_ms: number | null;
+}
+
+interface SampleRow {
+  sequence: number;
+  timestamp_ms: number;
+  latency_ms: number | null;
+  ok: number;
+}
+
+interface Storage {
+  db: DatabaseSync;
+  insertSample: ReturnType<DatabaseSync["prepare"]>;
+  selectRecentSamples: ReturnType<DatabaseSync["prepare"]>;
+  selectBucketLatencies: ReturnType<DatabaseSync["prepare"]>;
+  upsertMinuteAggregate: ReturnType<DatabaseSync["prepare"]>;
+  deleteOldRawSamples: ReturnType<DatabaseSync["prepare"]>;
+  deleteOldAggregates: ReturnType<DatabaseSync["prepare"]>;
+  selectLatestSequence: ReturnType<DatabaseSync["prepare"]>;
+}
 
 function getTrayAssetPath(state: ConnectionState) {
   const fileName =
@@ -105,10 +148,183 @@ function normalizePingIntervalMs(value: number) {
   return Math.round(clamp(value, MIN_PING_INTERVAL_MS, MAX_PING_INTERVAL_MS));
 }
 
-function trimHistory() {
-  if (pingHistory.length > HISTORY_LIMIT) {
-    pingHistory = pingHistory.slice(-HISTORY_LIMIT);
+function normalizeChartBucketMs(value: number) {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_CHART_BUCKET_MS;
   }
+
+  return Math.round(clamp(value, MIN_CHART_BUCKET_MS, MAX_CHART_BUCKET_MS));
+}
+
+function trimHistory() {
+  const oldestAllowedTimestamp = Date.now() - MEMORY_HISTORY_WINDOW_MS;
+  pingHistory = pingHistory.filter(
+    (sample) => sample.timestamp >= oldestAllowedTimestamp,
+  );
+
+  if (pingHistory.length > MEMORY_HISTORY_LIMIT) {
+    pingHistory = pingHistory.slice(-MEMORY_HISTORY_LIMIT);
+  }
+}
+
+function computeP95(values: number[]) {
+  if (!values.length) {
+    return null;
+  }
+
+  const sortedValues = [...values].sort((left, right) => left - right);
+  const p95Index = Math.ceil(sortedValues.length * 0.95) - 1;
+  return sortedValues[Math.max(0, p95Index)];
+}
+
+function initializeStorage() {
+  const databasePath = path.join(
+    app.getPath("userData"),
+    "network-monitor.sqlite",
+  );
+  const db = new DatabaseSync(databasePath);
+
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS raw_samples (
+      sequence INTEGER PRIMARY KEY,
+      timestamp_ms INTEGER NOT NULL,
+      latency_ms REAL,
+      ok INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS raw_samples_timestamp_idx
+      ON raw_samples(timestamp_ms);
+    CREATE TABLE IF NOT EXISTS minute_aggregates (
+      bucket_start_ms INTEGER PRIMARY KEY,
+      sample_count INTEGER NOT NULL,
+      success_count INTEGER NOT NULL,
+      offline_count INTEGER NOT NULL,
+      latency_sum_ms REAL NOT NULL,
+      p95_latency_ms REAL,
+      updated_at_ms INTEGER NOT NULL
+    );
+  `);
+
+  storage = {
+    db,
+    insertSample: db.prepare(`
+      INSERT INTO raw_samples (sequence, timestamp_ms, latency_ms, ok)
+      VALUES (?, ?, ?, ?)
+    `),
+    selectRecentSamples: db.prepare(`
+      SELECT sequence, timestamp_ms, latency_ms, ok
+      FROM raw_samples
+      WHERE timestamp_ms >= ?
+      ORDER BY sequence ASC
+    `),
+    selectBucketLatencies: db.prepare(`
+      SELECT latency_ms
+      FROM raw_samples
+      WHERE timestamp_ms >= ? AND timestamp_ms < ? AND ok = 1 AND latency_ms IS NOT NULL
+      ORDER BY latency_ms ASC
+    `),
+    upsertMinuteAggregate: db.prepare(`
+      INSERT INTO minute_aggregates (
+        bucket_start_ms,
+        sample_count,
+        success_count,
+        offline_count,
+        latency_sum_ms,
+        p95_latency_ms,
+        updated_at_ms
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(bucket_start_ms) DO UPDATE SET
+        sample_count = excluded.sample_count,
+        success_count = excluded.success_count,
+        offline_count = excluded.offline_count,
+        latency_sum_ms = excluded.latency_sum_ms,
+        p95_latency_ms = excluded.p95_latency_ms,
+        updated_at_ms = excluded.updated_at_ms
+    `),
+    deleteOldRawSamples: db.prepare(`
+      DELETE FROM raw_samples
+      WHERE timestamp_ms < ?
+    `),
+    deleteOldAggregates: db.prepare(`
+      DELETE FROM minute_aggregates
+      WHERE bucket_start_ms < ?
+    `),
+    selectLatestSequence: db.prepare(`
+      SELECT COALESCE(MAX(sequence), -1) AS latest_sequence
+      FROM raw_samples
+    `),
+  };
+}
+
+function restorePersistedHistory() {
+  if (!storage) {
+    return;
+  }
+
+  const cutoffTimestamp = Date.now() - MEMORY_HISTORY_WINDOW_MS;
+  const rows = storage.selectRecentSamples.all(
+    cutoffTimestamp,
+  ) as unknown as SampleRow[];
+
+  pingHistory = rows.map((row) => ({
+    sequence: row.sequence,
+    timestamp: row.timestamp_ms,
+    latencyMs: row.latency_ms,
+    ok: Boolean(row.ok),
+  }));
+  trimHistory();
+
+  const latestSequenceRow = storage.selectLatestSequence.get() as {
+    latest_sequence: number;
+  };
+  pingSequence = latestSequenceRow.latest_sequence + 1;
+}
+
+function persistSample(sample: PingSample) {
+  if (!storage) {
+    return;
+  }
+
+  storage.insertSample.run(
+    sample.sequence,
+    sample.timestamp,
+    sample.latencyMs,
+    sample.ok ? 1 : 0,
+  );
+
+  const bucketStartMs =
+    Math.floor(sample.timestamp / MINUTE_BUCKET_MS) * MINUTE_BUCKET_MS;
+  const bucketEndMs = bucketStartMs + MINUTE_BUCKET_MS;
+  const bucketSamples = pingHistory.filter(
+    (entry) =>
+      entry.timestamp >= bucketStartMs && entry.timestamp < bucketEndMs,
+  );
+  const successfulLatencies = bucketSamples
+    .map((entry) => entry.latencyMs)
+    .filter((value): value is number => value !== null);
+
+  storage.upsertMinuteAggregate.run(
+    bucketStartMs,
+    bucketSamples.length,
+    successfulLatencies.length,
+    bucketSamples.length - successfulLatencies.length,
+    successfulLatencies.reduce((total, value) => total + value, 0),
+    computeP95(successfulLatencies),
+    Date.now(),
+  );
+
+  maybePrunePersistedHistory(sample.timestamp);
+}
+
+function maybePrunePersistedHistory(now: number) {
+  if (!storage || now - lastRetentionPruneAt < RETENTION_PRUNE_INTERVAL_MS) {
+    return;
+  }
+
+  storage.deleteOldRawSamples.run(now - RAW_SAMPLE_RETENTION_MS);
+  storage.deleteOldAggregates.run(now - AGGREGATE_RETENTION_MS);
+  lastRetentionPruneAt = now;
 }
 
 async function runPing(host: string) {
@@ -318,18 +534,23 @@ async function buildSnapshot(
   forcePublicIpRefresh = false,
 ): Promise<NetworkSnapshot> {
   const pingResult = await runPing(DEFAULT_PING_HOST);
-
-  pingHistory.push({
+  const sample: PingSample = {
+    sequence: pingSequence,
     timestamp: Date.now(),
     latencyMs: pingResult.latencyMs,
     ok: pingResult.ok,
-  });
-  trimHistory();
+  };
 
-  const packetLossPercent = pingHistory.length
+  pingHistory.push(sample);
+  pingSequence += 1;
+  trimHistory();
+  persistSample(sample);
+
+  const recentSamples = pingHistory.slice(-STATUS_SAMPLE_LIMIT);
+  const packetLossPercent = recentSamples.length
     ? Math.round(
-        (pingHistory.filter((sample) => !sample.ok).length /
-          pingHistory.length) *
+        (recentSamples.filter((entry) => !entry.ok).length /
+          recentSamples.length) *
           100,
       )
     : 0;
@@ -339,6 +560,7 @@ async function buildSnapshot(
     timestamp: Date.now(),
     pingHost: DEFAULT_PING_HOST,
     pingIntervalMs,
+    chartBucketMs,
     state: deriveState(pingResult.latencyMs, packetLossPercent),
     latencyMs: pingResult.latencyMs,
     packetLossPercent,
@@ -468,6 +690,20 @@ async function setPingInterval(nextPingIntervalMs: number) {
   return refreshSnapshot(true);
 }
 
+async function setChartBucket(nextChartBucketMs: number) {
+  chartBucketMs = normalizeChartBucketMs(nextChartBucketMs);
+  if (currentSnapshot) {
+    currentSnapshot = {
+      ...currentSnapshot,
+      chartBucketMs,
+    };
+  }
+  if (windowRef && !windowRef.isDestroyed() && currentSnapshot) {
+    windowRef.webContents.send("network:snapshot", currentSnapshot);
+  }
+  return currentSnapshot || refreshSnapshot(true);
+}
+
 function createTray() {
   tray = new Tray(createTrayImage("offline"));
   tray.setTitle("");
@@ -502,6 +738,8 @@ function createTray() {
 }
 
 app.whenReady().then(() => {
+  initializeStorage();
+  restorePersistedHistory();
   if (!IS_DEV) {
     app.dock?.hide();
   }
@@ -514,6 +752,7 @@ app.on("before-quit", () => {
   if (refreshTimer) {
     clearInterval(refreshTimer);
   }
+  storage?.db.close();
 });
 
 ipcMain.handle("network:get-snapshot", async () => {
@@ -530,3 +769,7 @@ ipcMain.handle(
     return setPingInterval(intervalMs);
   },
 );
+
+ipcMain.handle("network:set-chart-bucket", async (_event, bucketMs: number) => {
+  return setChartBucket(bucketMs);
+});

@@ -1,6 +1,7 @@
 export type ConnectionState = "online" | "degraded" | "offline";
 
 export interface PingSample {
+  sequence: number;
   timestamp: number;
   latencyMs: number | null;
   ok: boolean;
@@ -10,6 +11,7 @@ export interface NetworkSnapshot {
   timestamp: number;
   pingHost: string;
   pingIntervalMs: number;
+  chartBucketMs: number;
   state: ConnectionState;
   latencyMs: number | null;
   packetLossPercent: number;

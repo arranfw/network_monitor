@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld("networkMonitor", {
   refresh: () => ipcRenderer.invoke("network:refresh"),
   setPingIntervalMs: (intervalMs: number) =>
     ipcRenderer.invoke("network:set-ping-interval", intervalMs),
+  setChartBucketMs: (bucketMs: number) =>
+    ipcRenderer.invoke("network:set-chart-bucket", bucketMs),
   onSnapshot: (listener: (snapshot: unknown) => void) => {
     const wrappedListener = (_event: unknown, snapshot: unknown) => {
       listener(snapshot);
