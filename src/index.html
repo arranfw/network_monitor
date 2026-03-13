@@ -15,10 +15,30 @@
   <body>
     <main class="panel">
       <section class="topbar">
-        <div>
-          <p class="eyebrow">macOS menu bar monitor</p>
-          <h1>Network Monitor</h1>
+        <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
+          <div>
+            <p class="eyebrow">macOS menu bar monitor</p>
+            <h1>Network Monitor</h1>
+          </div>
+          <label
+            class="toggle-control"
+            for="monitoringToggle"
+          >
+            <span class="interval-label">Monitoring</span>
+            <span class="toggle-wrap">
+              <input
+                id="monitoringToggle"
+                class="toggle-input"
+                type="checkbox"
+                checked
+              />
+              <span class="toggle-track">
+                <span class="toggle-thumb"></span>
+              </span>
+            </span>
+          </label>
         </div>
+
         <div class="topbar-actions">
           <label
             class="interval-control"
@@ -56,12 +76,7 @@
               <span class="interval-unit">min</span>
             </div>
           </label>
-          <button
-            id="refreshButton"
-            type="button"
-          >
-            Refresh
-          </button>
+   
         </div>
       </section>
 
@@ -84,11 +99,18 @@
         <div class="headline-grid">
           <div>
             <p class="label">Current latency</p>
-            <div
-              id="latencyValue"
-              class="headline-value"
-            >
-              --
+            <div class="headline-value-row">
+              <div
+                id="latencyValue"
+                class="headline-value"
+              >
+                --
+              </div>
+              <span
+                id="pingPulse"
+                class="ping-pulse"
+                aria-hidden="true"
+              ></span>
             </div>
           </div>
           <div>

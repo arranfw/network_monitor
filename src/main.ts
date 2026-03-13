@@ -43,7 +43,7 @@ type WifiConnectionData = Systeminformation.WifiConnectionData;
 
 const execFileAsync = promisify(execFile);
 
-const WINDOW_SIZE = { width: 400, height: 700 };
+const WINDOW_SIZE = { width: 400, height: 600 };
 const HISTORY_LIMIT = 90;
 const DEFAULT_PING_INTERVAL_MS = 2_000;
 const MIN_PING_INTERVAL_MS = 1_000;
@@ -51,6 +51,7 @@ const MAX_PING_INTERVAL_MS = 60_000;
 const DEFAULT_CHART_BUCKET_MS = 60_000;
 const MIN_CHART_BUCKET_MS = 6_000;
 const MAX_CHART_BUCKET_MS = 60 * 60_000;
+const DEFAULT_MONITORING_ENABLED = true;
 const PUBLIC_IP_TTL_MS = 60_000;
 const NETWORK_DETAILS_TTL_MS = 15_000;
 const MEMORY_HISTORY_WINDOW_MS = 6 * 60 * 60 * 1_000;
@@ -76,6 +77,7 @@ let trayMenu: Electron.Menu | null = null;
 let suppressTrayClickUntil = 0;
 let pingIntervalMs = DEFAULT_PING_INTERVAL_MS;
 let chartBucketMs = DEFAULT_CHART_BUCKET_MS;
+let monitoringEnabled = DEFAULT_MONITORING_ENABLED;
 let pingSequence = 0;
 let storage: Storage | null = null;
 let lastRetentionPruneAt = 0;
@@ -85,6 +87,7 @@ let cachedNetworkDetails: Omit<
   | "pingHost"
   | "pingIntervalMs"
   | "chartBucketMs"
+  | "monitoringEnabled"
   | "state"
   | "latencyMs"
   | "packetLossPercent"
@@ -108,6 +111,11 @@ interface SampleRow {
   ok: number;
 }
 
+interface SettingRow {
+  setting_key: string;
+  setting_value: string;
+}
+
 interface Storage {
   db: DatabaseSync;
   insertSample: ReturnType<DatabaseSync["prepare"]>;
@@ -117,6 +125,8 @@ interface Storage {
   deleteOldRawSamples: ReturnType<DatabaseSync["prepare"]>;
   deleteOldAggregates: ReturnType<DatabaseSync["prepare"]>;
   selectLatestSequence: ReturnType<DatabaseSync["prepare"]>;
+  selectSetting: ReturnType<DatabaseSync["prepare"]>;
+  upsertSetting: ReturnType<DatabaseSync["prepare"]>;
 }
 
 function getTrayAssetPath(state: ConnectionState) {
@@ -203,6 +213,11 @@ function initializeStorage() {
       p95_latency_ms REAL,
       updated_at_ms INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS app_settings (
+      setting_key TEXT PRIMARY KEY,
+      setting_value TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
   `);
 
   storage = {
@@ -254,13 +269,60 @@ function initializeStorage() {
       SELECT COALESCE(MAX(sequence), -1) AS latest_sequence
       FROM raw_samples
     `),
+    selectSetting: db.prepare(`
+      SELECT setting_key, setting_value
+      FROM app_settings
+      WHERE setting_key = ?
+    `),
+    upsertSetting: db.prepare(`
+      INSERT INTO app_settings (setting_key, setting_value, updated_at_ms)
+      VALUES (?, ?, ?)
+      ON CONFLICT(setting_key) DO UPDATE SET
+        setting_value = excluded.setting_value,
+        updated_at_ms = excluded.updated_at_ms
+    `),
   };
+}
+
+function getPersistedSetting(key: string) {
+  if (!storage) {
+    return null;
+  }
+
+  const row = storage.selectSetting.get(key) as SettingRow | undefined;
+  return row?.setting_value ?? null;
+}
+
+function persistSetting(key: string, value: number) {
+  if (!storage) {
+    return;
+  }
+
+  storage.upsertSetting.run(key, String(value), Date.now());
 }
 
 function restorePersistedHistory() {
   if (!storage) {
     return;
   }
+
+  const persistedPingInterval = Number.parseInt(
+    getPersistedSetting("ping_interval_ms") ?? "",
+    10,
+  );
+  pingIntervalMs = normalizePingIntervalMs(persistedPingInterval);
+
+  const persistedChartBucket = Number.parseInt(
+    getPersistedSetting("chart_bucket_ms") ?? "",
+    10,
+  );
+  chartBucketMs = normalizeChartBucketMs(persistedChartBucket);
+
+  const persistedMonitoringEnabled = getPersistedSetting("monitoring_enabled");
+  monitoringEnabled =
+    persistedMonitoringEnabled === null
+      ? DEFAULT_MONITORING_ENABLED
+      : persistedMonitoringEnabled !== "0";
 
   const cutoffTimestamp = Date.now() - MEMORY_HISTORY_WINDOW_MS;
   const rows = storage.selectRecentSamples.all(
@@ -533,6 +595,32 @@ async function getNetworkDetails(forceRefresh = false) {
 async function buildSnapshot(
   forcePublicIpRefresh = false,
 ): Promise<NetworkSnapshot> {
+  if (!monitoringEnabled) {
+    const recentSamples = pingHistory.slice(-STATUS_SAMPLE_LIMIT);
+    const latestSample = pingHistory.at(-1) ?? null;
+    const packetLossPercent = recentSamples.length
+      ? Math.round(
+          (recentSamples.filter((entry) => !entry.ok).length /
+            recentSamples.length) *
+            100,
+        )
+      : 0;
+    const networkDetails = await getNetworkDetails(forcePublicIpRefresh);
+
+    return {
+      timestamp: Date.now(),
+      pingHost: DEFAULT_PING_HOST,
+      pingIntervalMs,
+      chartBucketMs,
+      monitoringEnabled,
+      state: deriveState(latestSample?.latencyMs ?? null, packetLossPercent),
+      latencyMs: latestSample?.latencyMs ?? null,
+      packetLossPercent,
+      ...networkDetails,
+      history: [...pingHistory],
+    };
+  }
+
   const pingResult = await runPing(DEFAULT_PING_HOST);
   const sample: PingSample = {
     sequence: pingSequence,
@@ -561,6 +649,7 @@ async function buildSnapshot(
     pingHost: DEFAULT_PING_HOST,
     pingIntervalMs,
     chartBucketMs,
+    monitoringEnabled,
     state: deriveState(pingResult.latencyMs, packetLossPercent),
     latencyMs: pingResult.latencyMs,
     packetLossPercent,
@@ -676,6 +765,12 @@ function toggleWindow() {
 function startRefreshLoop() {
   if (refreshTimer) {
     clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+
+  if (!monitoringEnabled) {
+    void refreshSnapshot(true);
+    return;
   }
 
   void refreshSnapshot(true);
@@ -686,12 +781,14 @@ function startRefreshLoop() {
 
 async function setPingInterval(nextPingIntervalMs: number) {
   pingIntervalMs = normalizePingIntervalMs(nextPingIntervalMs);
+  persistSetting("ping_interval_ms", pingIntervalMs);
   startRefreshLoop();
   return refreshSnapshot(true);
 }
 
 async function setChartBucket(nextChartBucketMs: number) {
   chartBucketMs = normalizeChartBucketMs(nextChartBucketMs);
+  persistSetting("chart_bucket_ms", chartBucketMs);
   if (currentSnapshot) {
     currentSnapshot = {
       ...currentSnapshot,
@@ -702,6 +799,13 @@ async function setChartBucket(nextChartBucketMs: number) {
     windowRef.webContents.send("network:snapshot", currentSnapshot);
   }
   return currentSnapshot || refreshSnapshot(true);
+}
+
+async function setMonitoringEnabled(nextMonitoringEnabled: boolean) {
+  monitoringEnabled = Boolean(nextMonitoringEnabled);
+  persistSetting("monitoring_enabled", monitoringEnabled ? 1 : 0);
+  startRefreshLoop();
+  return refreshSnapshot(true);
 }
 
 function createTray() {
@@ -773,3 +877,10 @@ ipcMain.handle(
 ipcMain.handle("network:set-chart-bucket", async (_event, bucketMs: number) => {
   return setChartBucket(bucketMs);
 });
+
+ipcMain.handle(
+  "network:set-monitoring-enabled",
+  async (_event, enabled: boolean) => {
+    return setMonitoringEnabled(enabled);
+  },
+);

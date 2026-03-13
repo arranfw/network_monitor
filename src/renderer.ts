@@ -7,19 +7,22 @@ const pingHost = document.querySelector<HTMLParagraphElement>("#pingHost");
 const connectionValue = document.querySelector<HTMLParagraphElement>("#connectionValue");
 const wifiValue = document.querySelector<HTMLParagraphElement>("#wifiValue");
 const updatedValue = document.querySelector<HTMLParagraphElement>("#updatedValue");
+const pingPulse = document.querySelector<HTMLSpanElement>("#pingPulse");
 const latencyChart = document.querySelector<HTMLCanvasElement>("#latencyChart");
-const refreshButton = document.querySelector<HTMLButtonElement>("#refreshButton");
 const intervalInput = document.querySelector<HTMLInputElement>("#intervalInput");
 const bucketInput = document.querySelector<HTMLInputElement>("#bucketInput");
+const monitoringToggle = document.querySelector<HTMLInputElement>("#monitoringToggle");
 
 let latestSnapshot: NetworkSnapshot | null = null;
 let isApplyingInterval = false;
 let isApplyingBucket = false;
+let isApplyingMonitoring = false;
 const DEFAULT_CHART_BUCKET_MS = 60_000;
 const MIN_CHART_BUCKET_MS = 6_000;
 const MIN_CHART_BUCKET_MINUTES = 0.1;
 const MAX_CHART_BUCKET_MINUTES = 60;
 let chartBucketMs = DEFAULT_CHART_BUCKET_MS;
+let lastRenderedSequence: number | null = null;
 
 function formatBucketMinutes(bucketMs: number) {
   const bucketMinutes = bucketMs / DEFAULT_CHART_BUCKET_MS;
@@ -44,6 +47,16 @@ function formatLatency(latencyMs: number | null) {
   }
 
   return `${Math.round(latencyMs)} ms`;
+}
+
+function triggerPingPulse() {
+  if (!pingPulse) {
+    return;
+  }
+
+  pingPulse.classList.remove("is-active");
+  void pingPulse.offsetWidth;
+  pingPulse.classList.add("is-active");
 }
 
 function formatTimestamp(timestamp: number) {
@@ -94,9 +107,27 @@ function buildAggregatedBars(
     }
   }
 
-  const bars = Array.from(groupedSamples.entries())
-    .sort(([leftIndex], [rightIndex]) => leftIndex - rightIndex)
-    .map(([, chunk]) => {
+  const currentBucketIndex = Math.floor(Date.now() / bucketWindowMs);
+  const firstVisibleBucketIndex = currentBucketIndex - maxBars + 1;
+  const bars = [];
+
+  for (
+    let bucketIndex = firstVisibleBucketIndex;
+    bucketIndex <= currentBucketIndex;
+    bucketIndex += 1
+  ) {
+    const chunk = groupedSamples.get(bucketIndex);
+
+    if (!chunk?.length) {
+      bars.push({
+        latencyMs: null,
+        p95LatencyMs: null,
+        hasOfflineSample: false,
+        hasSamples: false,
+      });
+      continue;
+    }
+
     const successfulLatencies = chunk
       .map((sample) => sample.latencyMs)
       .filter((value): value is number => value !== null)
@@ -105,16 +136,17 @@ function buildAggregatedBars(
       ? Math.ceil(successfulLatencies.length * 0.95) - 1
       : -1;
 
-    return {
+    bars.push({
       latencyMs: successfulLatencies.length
         ? successfulLatencies.reduce((total, value) => total + value, 0) / successfulLatencies.length
         : null,
       p95LatencyMs: successfulLatencies.length ? successfulLatencies[p95Index] : null,
       hasOfflineSample: chunk.some((sample) => !sample.ok || sample.latencyMs === null),
-    };
-  });
+      hasSamples: true,
+    });
+  }
 
-  return bars.slice(-maxBars);
+  return bars;
 }
 
 function drawHistory(
@@ -193,6 +225,10 @@ function drawHistory(
     const x = seriesStartX + index * (barWidth + barGap);
     const p95X = x - Math.floor((p95BarWidth - barWidth) / 2);
 
+    if (!bar.hasSamples) {
+      return;
+    }
+
     if (bar.p95LatencyMs !== null) {
       const normalizedP95Height = Math.max(6, (bar.p95LatencyMs / maxLatency) * chartHeight);
       const p95Y = chartPadding.top + chartHeight - normalizedP95Height;
@@ -242,7 +278,14 @@ function drawHistory(
 }
 
 function render(snapshot: NetworkSnapshot) {
+  const latestSequence = snapshot.history.at(-1)?.sequence ?? null;
+  const shouldPulse =
+    snapshot.monitoringEnabled &&
+    latestSequence !== null &&
+    latestSequence !== lastRenderedSequence;
+
   latestSnapshot = snapshot;
+  lastRenderedSequence = latestSequence;
 
   if (latencyValue) {
     latencyValue.textContent = formatLatency(snapshot.latencyMs);
@@ -281,13 +324,16 @@ function render(snapshot: NetworkSnapshot) {
     bucketInput.value = formatBucketMinutes(chartBucketMs);
   }
 
+  if (monitoringToggle && !isApplyingMonitoring) {
+    monitoringToggle.checked = snapshot.monitoringEnabled;
+  }
+
+  if (shouldPulse) {
+    triggerPingPulse();
+  }
+
   drawHistory(snapshot.history, chartBucketMs, snapshot.state);
 }
-
-refreshButton?.addEventListener("click", async () => {
-  const snapshot = await window.networkMonitor.refresh();
-  render(snapshot);
-});
 
 async function applyPingInterval() {
   if (!intervalInput) {
@@ -336,6 +382,23 @@ async function applyChartBucket() {
   }
 }
 
+async function applyMonitoringEnabled() {
+  if (!monitoringToggle) {
+    return;
+  }
+
+  isApplyingMonitoring = true;
+
+  try {
+    const snapshot = await window.networkMonitor.setMonitoringEnabled(
+      monitoringToggle.checked,
+    );
+    render(snapshot);
+  } finally {
+    isApplyingMonitoring = false;
+  }
+}
+
 intervalInput?.addEventListener("change", () => {
   void applyPingInterval();
 });
@@ -350,6 +413,10 @@ bucketInput?.addEventListener("change", () => {
 
 bucketInput?.addEventListener("blur", () => {
   void applyChartBucket();
+});
+
+monitoringToggle?.addEventListener("change", () => {
+  void applyMonitoringEnabled();
 });
 
 window.addEventListener("resize", () => {

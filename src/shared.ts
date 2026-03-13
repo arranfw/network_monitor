@@ -12,6 +12,7 @@ export interface NetworkSnapshot {
   pingHost: string;
   pingIntervalMs: number;
   chartBucketMs: number;
+  monitoringEnabled: boolean;
   state: ConnectionState;
   latencyMs: number | null;
   packetLossPercent: number;

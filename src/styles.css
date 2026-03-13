@@ -45,14 +45,12 @@ body {
 .detail-card {
   border: 1px solid var(--stroke);
   box-shadow: 0 22px 50px rgba(0, 0, 0, 0.25);
-  backdrop-filter: blur(20px);
 }
 
 .topbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
   padding: 12px 14px;
   border-radius: 18px;
   background: rgba(12, 18, 28, 0.68);
@@ -97,6 +95,7 @@ button:hover {
   transform: translateY(-1px);
 }
 
+.toggle-control,
 .interval-control {
   display: grid;
   gap: 4px;
@@ -117,6 +116,48 @@ button:hover {
   border-radius: 12px;
   border: 1px solid var(--stroke);
   background: rgba(255, 255, 255, 0.04);
+}
+
+.toggle-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.toggle-input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.toggle-track {
+  width: 42px;
+  height: 24px;
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.08);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.toggle-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(247, 244, 235, 0.96);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.toggle-input:checked + .toggle-track {
+  background: rgba(116, 232, 180, 0.24);
+  border-color: rgba(116, 232, 180, 0.35);
+}
+
+.toggle-input:checked + .toggle-track .toggle-thumb {
+  transform: translateX(18px);
+  background: var(--ok);
 }
 
 .interval-input {
@@ -213,6 +254,42 @@ button:hover {
   line-height: 1;
 }
 
+.headline-value-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ping-pulse {
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: rgba(116, 232, 180, 0.28);
+  box-shadow: 0 0 0 0 rgba(116, 232, 180, 0);
+    opacity: 0;
+}
+
+.ping-pulse.is-active {
+  animation: ping-pulse-once 320ms ease-out;
+}
+
+@keyframes ping-pulse-once {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(116, 232, 180, 0.45);
+  }
+
+  100% {
+    opacity: 0;
+    transform: scale(1.35);
+    box-shadow: 0 0 0 8px rgba(116, 232, 180, 0.14);
+  }
+  
+
+}
+
 .headline-side {
   margin-top: 4px;
   font-size: 1.35rem;
@@ -225,7 +302,6 @@ button:hover {
   height: 136px;
   display: block;
   border-radius: 14px;
-  margin: 4px 0 8px;
 }
 
 .caption {
@@ -239,10 +315,8 @@ button:hover {
 }
 
 .detail-card {
-  min-height: 72px;
   border-radius: 16px;
   padding: 12px;
-  background: var(--panel);
 }
 
 .detail-value {
